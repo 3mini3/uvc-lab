@@ -1,0 +1,10 @@
+/target/
+*.pdb
+
+/dist/
+/build/
+*.egg-info/
+.venv/
+__pycache__/
+.env*
+/presets/recordings/

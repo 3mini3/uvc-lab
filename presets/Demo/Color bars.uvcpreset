@@ -1,0 +1,11 @@
+version = 1
+camera = "uvclab:demo"
+name = "Demo / Color bars"
+
+[controls.Exposure]
+value = -6
+auto = false
+
+[controls.Brightness]
+value = 24
+auto = false

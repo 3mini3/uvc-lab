@@ -1,0 +1,5 @@
+include Cargo.toml Cargo.lock
+include LICENSE THIRD_PARTY_NOTICES.txt
+include README.md TARGET_FOCUS.md PYTHON_INSTALL.md
+recursive-include src *.rs focus_worker.py
+recursive-include presets/Demo *.uvcpreset
