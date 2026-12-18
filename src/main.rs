@@ -1274,11 +1274,19 @@ impl Lab {
         ui.separator();
         ui.horizontal(|ui| {
             title(ui, "PRESETS");
+            if ui.small_button("Open").on_hover_text("Open preset (Ctrl+O)").clicked()
+                && let Some(path) = dialog(&self.root).pick_file()
+            {
+                self.open(path);
+            }
             if ui
-                .small_button("Refresh")
-                .on_hover_text("Scan the selected workspace again")
+                .add_enabled(!self.controls.is_empty(), egui::Button::new("Save as").small())
+                .on_hover_text("Save preset (Ctrl+S)")
                 .clicked()
             {
+                self.save();
+            }
+            if studio::refresh_button(ui, "Scan the selected workspace again").clicked() {
                 self.scan(self.root.clone())
             }
         });
@@ -2245,10 +2253,19 @@ fn main() -> eframe::Result {
             *p = std::env::current_dir().unwrap_or_default().join(&*p)
         }
     }
+    let icon = image::load_from_memory(include_bytes!("../assets/uvc-lab.png"))
+        .expect("bundled UVC Lab icon")
+        .into_rgba8();
+    let (icon_width, icon_height) = icon.dimensions();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(if narrow { [940., 550.] } else { [1320., 820.] })
-            .with_min_inner_size([940., 550.]),
+            .with_min_inner_size([940., 550.])
+            .with_icon(egui::IconData {
+                rgba: icon.into_raw(),
+                width: icon_width,
+                height: icon_height,
+            }),
         ..Default::default()
     };
     eframe::run_native(

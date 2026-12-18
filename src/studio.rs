@@ -48,6 +48,27 @@ fn brand(ui: &mut Ui) {
     ui.label(RichText::new("UVC LAB").size(15.).strong().color(TEXT));
 }
 
+pub(super) fn refresh_button(ui: &mut Ui, label: &str) -> egui::Response {
+    let response = ui
+        .add(egui::Button::new("").min_size(egui::vec2(25., 22.)))
+        .on_hover_text(label);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let stroke = egui::Stroke::new(1.35_f32, ui.style().interact(&response).text_color());
+    let arc: Vec<_> = (0..=20)
+        .map(|i| {
+            let angle = -0.65 + i as f32 / 20. * 5.3;
+            response.rect.center() + egui::vec2(angle.cos(), -angle.sin()) * 5.7
+        })
+        .collect();
+    let tip = arc[0];
+    let tangent = (tip - arc[1]).normalized();
+    let back = tip - tangent * 3.4;
+    ui.painter().line_segment([tip, back + tangent.rot90() * 2.3], stroke);
+    ui.painter().line_segment([tip, back - tangent.rot90() * 2.3], stroke);
+    ui.painter().add(egui::Shape::line(arc, stroke));
+    response
+}
+
 fn display_profile(p: CaptureMode) -> &'static str {
     match p {
         CaptureMode::Fast => "Fast preview",
@@ -144,8 +165,8 @@ impl Lab {
             self.layout.focus = false;
         }
         let mut next = None;
-        let mut open = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O));
-        let mut save = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
+        let open = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O));
+        let save = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
         let width = ctx.screen_rect().width();
         egui::TopBottomPanel::top("bar").frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(10,6))).show(ctx, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.,5.);
@@ -167,26 +188,28 @@ impl Lab {
                         }
                         if ui.selectable_label(self.is_demo(),"Demo / Color bars").clicked(){next=Some(None);}
                     }).response.on_hover_text(name);
+                    if refresh_button(ui, "Rescan cameras").clicked() {
+                        self.send(Command::Scan);
+                    }
                     self.profile_picker(ui);
-                    ui.menu_button("Camera",|ui| {
-                        if ui.button("Rescan devices").clicked(){self.send(Command::Scan);ui.close();}
-                        if ui.add_enabled(self.active.is_some()&&self.recording.is_none(),egui::Button::new("Disconnect")).clicked(){
-                            self.close_controls();
-                            self.active=None;self.usb_rx=None;self.usb_summary="USB: no camera".into();
-                            self.preview=None;self.frame=None;self.texture=None;
-                            self.controls.clear();self.pending=None;self.status="Disconnected".into();
-                            ui.close();
-                        }
-                        if self.frame.as_ref().is_some_and(|f|f.bgrx) &&
-                        ui.checkbox(&mut self.cpu_compare,"CPU compare").on_hover_text("Use CPU color conversion on the current full-size stream without reopening the camera.").changed(){
-                            self.metrics=Metrics::default();self.texture=None;
-                        }
-                        if ui.button("Stream diagnostics").clicked(){self.layout.diagnostics=true;ui.close();}
-                    });
-                    ui.menu_button("Preset",|ui|{
-                        if ui.button("Open...     Ctrl+O").clicked(){open=true;ui.close();}
-                        if ui.add_enabled(!self.controls.is_empty(),egui::Button::new("Save as... Ctrl+S")).clicked(){save=true;ui.close();}
-                    });
+                    if ui
+                        .add_enabled(self.active.is_some() && self.recording.is_none(), egui::Button::new("Disconnect"))
+                        .on_disabled_hover_text("Select a camera or stop recording first.")
+                        .clicked()
+                    {
+                        self.close_controls();
+                        self.active=None;self.usb_rx=None;self.usb_summary="USB: no camera".into();
+                        self.preview=None;self.frame=None;self.texture=None;
+                        self.controls.clear();self.pending=None;self.status="Disconnected".into();
+                        self.focus.stop();
+                    }
+                    if ui
+                        .add(egui::Button::new("Info").selected(self.layout.diagnostics))
+                        .on_hover_text("Driver capture formats, USB link, processing times and log path")
+                        .clicked()
+                    {
+                        self.layout.diagnostics = !self.layout.diagnostics;
+                    }
                 }
 
             });
@@ -200,16 +223,6 @@ impl Lab {
                     if self.recording.is_some() {
                         ui.separator();
                         self.recording_ui(ui);
-                    }else{
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                            if ui.button("Stats").on_hover_text("Driver capture formats, diagnostics, processing times and log path").clicked(){self.layout.diagnostics=!self.layout.diagnostics;}
-                            if self.active.is_some() && !self.is_demo(){
-                                if let Some(st)=self.preview.as_ref().and_then(Preview::processing_stats){
-                                    ui.label(RichText::new(format!("Read {:.1} ms   CPU {:.1} ms",st.read_ms,st.cpu_ms)).size(12.).color(SUBTLE)).on_hover_text(format!("Mean over {} samples in {:.1}s. Reader wait includes camera cadence; CPU prep is decode / packing. Not sensor-to-display latency.",st.samples,st.seconds));
-                                }
-                                ui.add(egui::Label::new(RichText::new(&self.usb_summary).size(12.).color(SUBTLE)).truncate()).on_hover_text(format!("{} — negotiated USB link, not payload throughput.",self.usb_summary));
-                            }
-                        });
                     }
                 });
 
@@ -301,9 +314,13 @@ impl Lab {
             return;
         }
         let mut open = true;
-        egui::Window::new("Stream diagnostics").open(&mut open).default_width(500.).default_height(330.).vscroll(true).show(ctx,|ui|{
+        egui::Window::new("Info").open(&mut open).default_width(500.).default_height(330.).vscroll(true).show(ctx,|ui|{
             if self.is_demo(){ui.label("Synthetic color bars. Camera, USB and timing data are unavailable.");}
             else if self.active.is_none(){ui.label("Select a device to inspect its stream.");}
+            if self.frame.as_ref().is_some_and(|f|f.bgrx) &&
+                ui.checkbox(&mut self.cpu_compare,"CPU compare").on_hover_text("Use CPU color conversion on the current full-size stream without reopening the camera.").changed() {
+                self.metrics=Metrics::default();self.texture=None;
+            }
             if let Some(p)=&self.preview {
                 ui.strong("Stream");
                 ui.label(p.status());
@@ -349,13 +366,13 @@ impl Lab {
                     ui.colored_label(
                         ORANGE,
                         format!(
-                            "No first frame after {} s. Open Stats for details.",
+                            "No first frame after {} s. Open Info for details.",
                             p.elapsed().as_secs()
                         ),
                     );
                 }
                 if p.is_finished() {
-                    ui.colored_label(ORANGE,if status.to_lowercase().contains("unavailable") {"Format unavailable. Check Stats > Driver capture formats or switch to Detail."}else if status.contains("80070005") {"Camera access denied. Check Windows camera permissions and competing apps."}else{"Preview stopped. Check Stats or restart preview."});
+                    ui.colored_label(ORANGE,if status.to_lowercase().contains("unavailable") {"Format unavailable. Check Info > Driver capture formats or switch to Detail."}else if status.contains("80070005") {"Camera access denied. Check Windows camera permissions and competing apps."}else{"Preview stopped. Check Info or restart preview."});
                 }
             }
         } else if self.active.is_some() && !self.is_demo() {

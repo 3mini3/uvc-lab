@@ -2,6 +2,8 @@ Unicode true
 RequestExecutionLevel user
 !include "x64.nsh"
 Name "UVC Lab"
+Icon "..\..\assets\uvc-lab.ico"
+UninstallIcon "..\..\assets\uvc-lab.ico"
 OutFile "..\..\target\UVC-Lab-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\UVC Lab"
 SetCompressor /SOLID lzma

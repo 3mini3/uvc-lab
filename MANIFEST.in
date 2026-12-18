@@ -3,3 +3,5 @@ include LICENSE THIRD_PARTY_NOTICES.txt
 include README.md TARGET_FOCUS.md PYTHON_INSTALL.md
 recursive-include src *.rs focus_worker.py
 recursive-include presets/Demo *.uvcpreset
+include build.rs
+recursive-include assets *.png *.ico *.rc *.res

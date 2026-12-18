@@ -139,10 +139,13 @@ impl Workspace {
             }
             let path = e.path();
             if meta.is_dir() {
-                nodes.push(Node {
-                    children: Some(self.walk(&path, depth + 1)),
-                    path,
-                })
+                let children = self.walk(&path, depth + 1);
+                if !children.is_empty() {
+                    nodes.push(Node {
+                        children: Some(children),
+                        path,
+                    });
+                }
             } else if meta.is_file() && is_preset(&path) {
                 self.files.push(path.clone());
                 nodes.push(Node {
@@ -188,7 +191,15 @@ mod tests {
             )]),
         };
         let a = root.join("a.uvcpreset");
-        let b = sub.join("a.uvcpreset");
+        let nested = sub.join("Nested");
+        fs::create_dir(&nested).unwrap();
+        let empty = root.join("Empty");
+        fs::create_dir(&empty).unwrap();
+        let recordings = root.join("recordings");
+        fs::create_dir(&recordings).unwrap();
+        let clip = recordings.join("clip.mkv");
+        fs::write(&clip, "not a preset").unwrap();
+        let b = nested.join("a.uvcpreset");
         let note = sub.join("ignore.txt");
         p.save(&a).unwrap();
         p.save(&b).unwrap();
@@ -197,13 +208,18 @@ mod tests {
         let w = Workspace::read(root.clone());
         assert_eq!(w.files.len(), 2);
         assert_eq!(w.tree.len(), 2);
-        assert_eq!(w.tree[0].children.as_ref().unwrap()[0].path, b);
+        let folders = w.tree[0].children.as_ref().unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].path, nested);
+        assert_eq!(folders[0].children.as_ref().unwrap()[0].path, b);
         fs::write(&a, "version = 2").unwrap();
         assert!(Preset::load(&a).is_err());
-        for f in [a, b, note] {
+        for f in [a, b, note, clip] {
             fs::remove_file(f).unwrap()
         }
-        fs::remove_dir(sub).unwrap();
+        for dir in [nested, sub, empty, recordings] {
+            fs::remove_dir(dir).unwrap();
+        }
         fs::remove_dir(root).unwrap()
     }
 }
