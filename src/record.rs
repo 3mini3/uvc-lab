@@ -9,7 +9,7 @@ use std::{
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,12 +85,42 @@ struct Counts {
     written: AtomicU64,
     dropped: AtomicU64,
 }
+#[derive(Clone, Copy, Debug)]
+pub struct TimedCapture {
+    limit: i64,
+    armed_at: Instant,
+    period: i64,
+    first: Option<i64>,
+    last: Option<i64>,
+    pub last_progress: Option<Instant>,
+    pub boundary_seen: bool,
+    pub irregular: bool,
+}
+impl TimedCapture {
+    fn new(duration: Duration, period: u64) -> Self {
+        Self {
+            armed_at: Instant::now(),
+            limit: duration.as_nanos().div_ceil(100).min(i64::MAX as u128) as i64,
+            period: period.min(i64::MAX as u64) as i64,
+            first: None,
+            last: None,
+            last_progress: None,
+            boundary_seen: false,
+            irregular: false,
+        }
+    }
+    pub fn elapsed(self) -> Duration {
+        Duration::from_nanos(self.first.zip(self.last)
+            .map_or(0, |(a, b)| (b.saturating_sub(a).max(0) as u64).saturating_mul(100)))
+    }
+}
 pub struct Recorder {
     tx: Option<SyncSender<Packet>>,
     worker: Option<JoinHandle<Result<Report, String>>>,
     counts: Arc<Counts>,
     accepted: u64,
     max_bytes: usize,
+    timed: Option<TimedCapture>,
 }
 impl Recorder {
     pub fn start(
@@ -100,6 +130,25 @@ impl Recorder {
         height: u32,
         fps_num: u32,
         fps_den: u32,
+    ) -> Result<Self, String> {
+        Self::start_inner(directory, format, width, height, fps_num, fps_den, None)
+    }
+    pub fn start_timed(
+        directory: PathBuf,
+        source: crate::preview::RecordingSource,
+        duration: Duration,
+    ) -> Result<Self, String> {
+        Self::start_inner(directory, source.format, source.width, source.height,
+            source.fps_num, source.fps_den, Some(duration))
+    }
+    fn start_inner(
+        directory: PathBuf,
+        format: Format,
+        width: u32,
+        height: u32,
+        fps_num: u32,
+        fps_den: u32,
+        duration: Option<Duration>,
     ) -> Result<Self, String> {
         if width == 0
             || height == 0
@@ -144,9 +193,11 @@ impl Recorder {
             counts,
             accepted: 0,
             max_bytes,
+            timed: duration.map(|t| TimedCapture::new(t, spec.period())),
         })
     }
 
+    #[cfg(test)]
     pub fn push(
         &mut self,
         ordinal: u64,
@@ -154,6 +205,31 @@ impl Recorder {
         discontinuity: bool,
         data: Arc<Vec<u8>>,
     ) -> Result<(), String> {
+        self.push_at(ordinal, pts_100ns, discontinuity, data, Instant::now())
+    }
+    pub fn push_at(
+        &mut self, ordinal: u64, pts_100ns: i64, discontinuity: bool, data: Arc<Vec<u8>>,
+        received: Instant,
+    ) -> Result<(), String> {
+        if let Some(timing) = self.timed.as_mut() {
+            if timing.boundary_seen || received < timing.armed_at { return Ok(()); }
+            if let Some(last) = timing.last {
+                if pts_100ns <= last {
+                    timing.irregular = true;
+                    self.stop();
+                    return Err("Native recording timestamp did not advance".into());
+                }
+                if discontinuity || pts_100ns.saturating_sub(last) > (3 * timing.period).max(2_500_000) {
+                    timing.irregular = true;
+                }
+            }
+            if timing.first.is_some_and(|first| pts_100ns.saturating_sub(first) >= timing.limit) {
+                // The boundary sample is not part of the half-open recording window.
+                timing.boundary_seen = true;
+                self.stop();
+                return Ok(());
+            }
+        }
         let tx = self.tx.as_ref().ok_or("Recording stopped")?;
         if data.len() > self.max_bytes {
             self.counts.invalid.store(1, Relaxed);
@@ -167,7 +243,14 @@ impl Recorder {
             data,
             drops: self.counts.dropped.load(Relaxed),
         }) {
-            Ok(()) => self.accepted += 1,
+            Ok(()) => {
+                self.accepted += 1;
+                if let Some(timing) = self.timed.as_mut() {
+                    timing.first.get_or_insert(pts_100ns);
+                    timing.last = Some(pts_100ns);
+                    timing.last_progress = Some(received);
+                }
+            }
             Err(TrySendError::Full(_)) => {
                 self.counts.dropped.fetch_add(1, Relaxed);
             }
@@ -199,6 +282,12 @@ impl Recorder {
     }
     pub fn dropped(&self) -> u64 {
         self.counts.dropped.load(Relaxed) + self.counts.rejected.load(Relaxed)
+    }
+    pub fn timed(&self) -> Option<TimedCapture> { self.timed }
+    pub fn note_attachment(&mut self) {
+        if let Some(timing) = self.timed.as_mut() {
+            timing.armed_at = Instant::now();
+        }
     }
     pub fn stop(&mut self) {
         self.tx.take();
@@ -552,6 +641,7 @@ mod tests {
             counts: Arc::default(),
             max_bytes: 12,
             accepted: 0,
+            timed: None,
         };
         for i in 0..10 {
             rec.push(i, 0, false, Arc::new(vec![0; 12])).unwrap();
@@ -672,4 +762,31 @@ mod tests {
             String::from_utf8_lossy(&decode.stderr)
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn timed_recording_keeps_pts_window_and_finishes_off_ui_thread() {
+    let root = std::env::temp_dir().join(format!("uvc-timed-{}-{:?}", std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    let source = crate::preview::RecordingSource { format: Format::Yuy2, width: 2, height: 2,
+        fps_num: 10, fps_den: 1 };
+    let mut rec = Recorder::start_timed(root.clone(), source, Duration::from_millis(300)).unwrap();
+    for (i, pts) in [9_000_000, 10_000_000, 11_000_000, 12_000_000, 13_000_000].into_iter().enumerate() {
+        rec.push(i as u64, pts, false, Arc::new(vec![0; 8])).unwrap();
+    }
+    assert_eq!(rec.frames(), 3);
+    let timing = rec.timed().unwrap();
+    assert!(timing.boundary_seen && !timing.irregular);
+    assert_eq!(timing.elapsed(), Duration::from_millis(200)); // Span of frame starts, not padded.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let report = loop {
+        if let Some(report) = rec.poll() { break report.unwrap(); }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(report.frames, 3);
+    assert_eq!(report.dropped, 0);
+    assert!(report.path.is_file());
+    fs::remove_dir_all(root).unwrap();
 }

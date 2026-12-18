@@ -165,10 +165,11 @@ impl Lab {
             self.layout.focus = false;
         }
         let mut next = None;
-        let open = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O));
-        let save = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
+        let open = !self.routine_is_running() && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O));
+        let save = !self.routine_is_running() && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
         let width = ctx.screen_rect().width();
         egui::TopBottomPanel::top("bar").frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(10,6))).show(ctx, |ui| {
+            if self.routine_is_running() { ui.disable(); }
             ui.spacing_mut().item_spacing = egui::vec2(6.,5.);
             ui.spacing_mut().button_padding = egui::vec2(8.,4.);
             ui.horizontal(|ui| {
@@ -473,7 +474,8 @@ impl Lab {
                 if self.recording.as_ref().is_some_and(|r| !r.stopping)
                     && ui.button("Stop recording").clicked()
                 {
-                    self.stop_recording(false);
+                    if self.routine_is_running() { self.routine_cancel(); }
+                    else { self.stop_recording(false); }
                 }
             });
         }

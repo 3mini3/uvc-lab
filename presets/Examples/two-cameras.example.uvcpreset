@@ -1,0 +1,23 @@
+version = 2
+name = "Two cameras / photo + recording"
+start_camera = "A"
+routine = "two-cameras.example.yaml"
+# Set true only after selecting your own cameras and checking the routine.
+auto_start = false
+# Omit output_dir to use Windows Videos/uvc-lab, or set workspace-relative path.
+# output_dir = "results"
+
+[cameras.A]
+device_id = "REPLACE_WITH_CAMERA_A_DEVICE_ID"
+format = "mjpeg"
+width = 1280
+height = 720
+fps = 30
+
+[cameras.B]
+device_id = "REPLACE_WITH_CAMERA_B_DEVICE_ID"
+format = "nv12"
+width = 1280
+height = 720
+fps = 30
+# For a nonintegral rate, specify e.g. fps = 30000 and fps_den = 1001.

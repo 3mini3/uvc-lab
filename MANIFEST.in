@@ -5,3 +5,4 @@ recursive-include src *.rs focus_worker.py
 recursive-include presets/Demo *.uvcpreset
 include build.rs
 recursive-include assets *.png *.ico *.rc *.res
+recursive-include presets/Examples *.uvcpreset *.yaml

@@ -32,3 +32,10 @@ Select NVIDIA CUDA and GPU Python in Target focus, or add
 -Cuda -GpuPython 'D:\your-gpu-venv\Scripts\python.exe' to the check command.
 UVC_GPU_PYTHON can also specify this interpreter. CPU encodes text once per prompt.
 https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html
+
+Capture routines
+----------------
+Use Routine by the status bar to edit steps or YAML and bind the preset's
+camera aliases to native formats. Save the YAML with the preset before enabling
+auto-start. Only open trusted presets.
+The default recording folder is Videos\uvc-lab for the current Windows user.

@@ -310,7 +310,10 @@ impl Lab {
             }
             Action::Trigger if enabled => match mode {
                 Mode::Photo => self.capture(),
-                Mode::Video if locked => self.stop_recording(false),
+                Mode::Video if locked => {
+                    if self.routine_is_running() { self.routine_cancel(); }
+                    else { self.stop_recording(false); }
+                }
                 Mode::Video => self.begin_recording(),
             },
             _ => {}

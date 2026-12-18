@@ -9,6 +9,8 @@ mod nv12;
 mod preset;
 mod preview;
 mod record;
+mod routine;
+mod routine_app;
 mod studio;
 mod usb;
 use controls::{Command, Control, Device, Event};
@@ -234,6 +236,9 @@ struct Lab {
     usb_summary: String,
     usb_rx: Option<Receiver<String>>,
     recording: Option<Recording>,
+    routines: routine_app::Panel,
+    routine_live_allowed: bool,
+    routine_record_result: Option<Result<(record::Report, record::TimedCapture), String>>,
     export_job: Option<export::Export>,
     smoke_export: bool,
     export_source: Option<PathBuf>,
@@ -340,6 +345,9 @@ impl Lab {
             usb_summary: "USB: no camera".into(),
             usb_rx: None,
             recording: None,
+            routines: routine_app::Panel::default(),
+            routine_live_allowed: !demo && !smoke,
+            routine_record_result: None,
             export_job: None,
             smoke_export: false,
             export_source: None,
@@ -452,36 +460,40 @@ impl Lab {
         app
     }
     fn begin_recording(&mut self) {
-        if self.lens.is_some(){self.status="Cancel lens focus before recording.".into();return;}
+        if self.routine_is_running() {
+            return;
+        }
+        if self.lens.is_some() {
+            self.status = "Cancel lens focus before recording.".into();
+            return;
+        }
         if self.recording.is_some() {
             return;
         }
-        let Some(preview) = self.preview.as_ref() else {
+        let Some(preview) = self.preview.as_ref() else { return; };
+        let Some(source) = preview.recording_source().filter(|_| !preview.is_finished() && self.frame.is_some()) else {
+            self.status = "No verified native camera stream. Select Fast MJPEG or one of the native modes first.".into();
             return;
         };
-        let Some(source) = preview
-            .recording_source()
-            .filter(|_| !preview.is_finished() && self.frame.is_some())
-        else {
-            self.status="No verified native camera stream. Select Fast MJPEG or one of the native modes first.".into();
-            return;
+        let result = routine::recording_folder().and_then(|directory| self.start_native_recording(directory, source, None));
+        self.status = match result {
+            Ok(()) => "Recording native video; Stop to finalize the files.".into(),
+            Err(e) => format!("Recording could not start: {e}"),
         };
-        let directory = self.root.join("recordings");
-        let writer = match record::Recorder::start(
-            directory.clone(),
-            source.format,
-            source.width,
-            source.height,
-            source.fps_num,
-            source.fps_den,
-        ) {
-            Ok(v) => Arc::new(Mutex::new(v)),
-            Err(e) => {
-                self.status = format!("Recording could not start: {e}");
-                return;
-            }
-        };
-        let active = preview.attach_matching_recorder(source, writer.clone());
+    }
+    fn start_native_recording(&mut self, directory: PathBuf, source: RecordingSource, duration: Option<Duration>) -> Result<(), String> {
+        let preview = self.preview.as_ref().filter(|p| !p.is_finished()).ok_or("No live preview")?;
+        if self.recording.is_some() { return Err("Recording already active".into()); }
+        let writer = match duration {
+            Some(duration) => record::Recorder::start_timed(directory.clone(), source, duration),
+            None => record::Recorder::start(directory.clone(), source.format, source.width, source.height,
+                source.fps_num, source.fps_den),
+        }?;
+        let writer = Arc::new(Mutex::new(writer));
+        if !preview.attach_matching_recorder(source, writer.clone()) {
+            writer.lock().unwrap().stop();
+            return Err("Source ended before recording could arm".into());
+        }
         self.recording = Some(Recording {
             writer,
             directory,
@@ -490,12 +502,7 @@ impl Lab {
             stopping: false,
             close_after: false,
         });
-        if !active {
-            self.stop_recording(false);
-            self.status = "Source ended before recording could arm.".into();
-        } else {
-            self.status = "Recording native video; Stop to finalize the files.".into();
-        }
+        Ok(())
     }
     fn stop_recording(&mut self, close_after: bool) {
         if let Some(r) = &mut self.recording {
@@ -523,11 +530,22 @@ impl Lab {
         let result = self
             .recording
             .as_ref()
-            .and_then(|r| r.writer.lock().unwrap().poll());
-        if let Some(result) = result {
+            .and_then(|r| {
+                let mut writer = r.writer.lock().unwrap();
+                let timing = writer.timed();
+                writer.poll().map(|result| (result, timing))
+            });
+        if let Some((result, timing)) = result {
             let close = self.recording.take().is_some_and(|r| r.close_after);
             if let Some(p) = &self.preview {
                 p.attach_recorder(None);
+            }
+            if let Some(timing) = timing {
+                self.routine_record_result = Some(result.map(|r| {
+                    self.export_source = Some(r.path.clone());
+                    (r, timing)
+                }));
+                return;
             }
             match result {
                 Ok(r) => {
@@ -762,7 +780,7 @@ impl Lab {
                 .add_enabled(idle, egui::Button::new("Choose recording..."))
                 .clicked()
                 && let Some(file) = rfd::FileDialog::new()
-                    .set_directory(self.root.join("recordings"))
+                    .set_directory(routine::recording_folder().unwrap_or_else(|_| self.root.clone()))
                     .add_filter("Native archive", &["mkv", "yuv"])
                     .pick_file()
             {
@@ -898,6 +916,7 @@ impl Lab {
         })
     }
     fn restart_preview(&mut self) {
+        if self.routine_is_running() { return; }
         if self.recording.is_some() {
             self.status = "Stop recording before changing camera or profile.".into();
             return;
@@ -919,6 +938,10 @@ impl Lab {
         self.status = "Preview only; DirectShow controls disconnected.".into();
     }
     fn select(&mut self, device: Option<Device>) {
+        if self.routine_is_running() { return; }
+        self.select_impl(device, None);
+    }
+    fn select_impl(&mut self, device: Option<Device>, strict: Option<&routine::Camera>) {
         if self.recording.is_some() {
             self.status = "Stop recording before changing cameras.".into();
             return;
@@ -948,7 +971,15 @@ impl Lab {
         self.skipped = 0;
         if let Some(d) = &self.active {
             let id = d.id.clone();
-            self.preview = Some(self.preview_for(id, d.name.clone()));
+            self.preview = Some(if let Some(camera) = strict {
+                let ctx = self.ctx.clone();
+                self.profile = camera.format.capture();
+                self.native_size = (camera.width as usize, camera.height as usize);
+                Preview::open_exact(id, self.profile, self.native_size, (camera.fps, camera.fps_den),
+                    move || ctx.request_repaint())
+            } else {
+                self.preview_for(id, d.name.clone())
+            });
             self.metrics = Metrics::default();
             self.status = "Preview only; DirectShow controls disconnected.".into();
         } else {
@@ -983,9 +1014,21 @@ impl Lab {
         self.frame = Some(std::sync::Arc::new(f))
     }
     fn open(&mut self, p: PathBuf) {
+        if self.routine_is_running() { return; }
         if self.recording.is_some() {
             self.status = "Stop recording before opening a camera preset.".into();
             return;
+        }
+        match routine::RoutinePreset::read_if_v2(&p) {
+            Ok(Some(preset)) => {
+                self.load_routine_preset(preset, p);
+                return;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.status = e;
+                return;
+            }
         }
         let preset = match Preset::load(&p) {
             Ok(v) => v,
@@ -1170,6 +1213,7 @@ impl Lab {
         self.active.as_ref().is_some_and(|d| d.id == DEMO)
     }
     fn save(&mut self) {
+        if self.routine_is_running() { return; }
         let Some(d) = &self.active else { return };
         let Some(mut file) = dialog(&self.root)
             .set_file_name("experiment.uvcpreset")
@@ -1197,7 +1241,7 @@ impl Lab {
         }
     }
     fn capture(&mut self) {
-        if self.experimental() {
+        if self.routine_is_running() || self.experimental() {
             return;
         }
         let Some(f) = &self.frame else { return };
@@ -1602,6 +1646,8 @@ impl Lab {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    self.routine_status_button(ui);
+                    ui.separator();
                     ui.label(RichText::new("STATUS").size(10.).strong().color(ORANGE));
                     ui.add(egui::Label::new(RichText::new(&self.status).size(12.)).truncate())
                         .on_hover_text(&self.status);
@@ -1612,13 +1658,19 @@ impl Lab {
             egui::SidePanel::left("files")
                 .default_width(202.)
                 .width_range(185.0..=240.)
-                .show(ctx, |ui| self.left(ui));
+                .show(ctx, |ui| {
+                    if self.routine_is_running() { ui.disable(); }
+                    self.left(ui);
+                });
         }
         if self.layout.controls() {
             egui::SidePanel::right("params")
                 .default_width(242.)
                 .width_range(220.0..=270.)
-                .show(ctx, |ui| self.right(ui));
+                .show(ctx, |ui| {
+                    if self.routine_is_running() { ui.disable(); }
+                    self.right(ui);
+                });
         }
         egui::CentralPanel::default()
             .frame(
@@ -1628,6 +1680,7 @@ impl Lab {
             )
             .show(ctx, |ui| self.canvas(ui));
         self.diagnostics(ctx);
+        self.routine_panel(ctx);
     }
 }
 impl eframe::App for Lab {
@@ -1646,12 +1699,17 @@ impl eframe::App for Lab {
             self.cancel_lens("Lens restoration requested; close again");
         }
         self.poll_recording(ctx);
+        if self.routine_is_running() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.routine_cancel();
+        }
+        self.tick_routine(ctx);
         self.poll_export();
         if self.export_job.is_some() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = "MP4 export is still running; wait for finalization.".into();
         }
-        if self.recording.is_some() && ctx.input(|i| i.viewport().close_requested()) {
+        if !self.routine_is_running() && self.recording.is_some() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.stop_recording(true);
         }
@@ -2182,6 +2240,7 @@ fn main() -> eframe::Result {
     let mut video_view = false;
     let mut focus_view = false;
     let mut guides_view = false;
+    let mut routine_view = false;
     let mut snapshot_delay = Duration::ZERO;
 
     let mut args = std::env::args_os().skip(1);
@@ -2204,6 +2263,8 @@ fn main() -> eframe::Result {
                     .expect("snapshot delay")
                     .min(30_000),
             );
+        } else if arg == "--ui-routine" {
+            routine_view = true;
         } else if arg == "--ui-guides" {
             guides_view = true;
         } else if arg == "--ui-focus" {
@@ -2281,6 +2342,7 @@ fn main() -> eframe::Result {
             }
             app.layout.focus = focus_view;
             app.layout.guides = guides_view;
+            if routine_view { app.show_routine_editor(); }
             if let Some(fixture) = export_fixture {
                 app.smoke_export = true;
                 app.photo_route = false;

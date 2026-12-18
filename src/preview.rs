@@ -135,6 +135,26 @@ impl Preview {
         size: Option<(usize, usize)>,
         on_frame: impl Fn() + Send + 'static,
     ) -> Self {
+        Self::open_impl(device_path, friendly_name, profile, size, None, on_frame)
+    }
+    pub fn open_exact(
+        device_path: String,
+        profile: CaptureMode,
+        size: (usize, usize),
+        rate: (u32, u32),
+        on_frame: impl Fn() + Send + 'static,
+    ) -> Self {
+        // Empty name disables Media Foundation friendly-name fallback.
+        Self::open_impl(device_path, String::new(), profile, Some(size), Some(rate), on_frame)
+    }
+    fn open_impl(
+        device_path: String,
+        friendly_name: String,
+        profile: CaptureMode,
+        size: Option<(usize, usize)>,
+        rate: Option<(u32, u32)>,
+        on_frame: impl Fn() + Send + 'static,
+    ) -> Self {
         let state = Arc::new(State {
             stop: AtomicBool::new(false),
             latest: Mutex::new(None),
@@ -165,7 +185,7 @@ impl Preview {
                     thread::sleep(std::time::Duration::from_millis(50));
                 };
                 if !s.stop.load(Ordering::Relaxed)
-                    && let Err(e) = capture(&s, &device_path, &friendly_name, profile, size, &on_frame)
+                    && let Err(e) = capture(&s, &device_path, &friendly_name, profile, size, rate, &on_frame)
                 {
                     s.stage(&format!("Preview failed: {e}"));
                 }
@@ -198,6 +218,7 @@ impl Preview {
         if route.source != Some(source) {
             return false;
         }
+        writer.lock().unwrap().note_attachment();
         route.writer = Some(writer);
         true
     }
@@ -488,10 +509,11 @@ impl State {
         ts: i64,
         discontinuity: bool,
         data: Arc<Vec<u8>>,
+        received: Instant,
     ) {
         let writer_handle = w;
         if let Ok(mut w) = writer_handle.lock()
-            && let Err(e) = w.push(ordinal, ts, discontinuity, data)
+            && let Err(e) = w.push_at(ordinal, ts, discontinuity, data, received)
         {
             self.log_line(&format!("Recording submission stopped: {e}"));
             w.stop();
@@ -537,6 +559,7 @@ fn capture(
     name: &str,
     profile: CaptureMode,
     size: Option<(usize, usize)>,
+    rate: Option<(u32, u32)>,
     notify: &impl Fn(),
 ) -> Result<()> {
     let _record_lifetime = RecordLifetime(state);
@@ -585,6 +608,7 @@ fn capture(
                 &types,
                 subtype,
                 size.unwrap_or((2560, 1440)),
+                rate,
             )?;
         }
         let mjpg = fast && select_mjpg(&reader, state);
@@ -656,7 +680,13 @@ fn capture(
             expected,
             wanted.map(|_| size.unwrap_or((2560, 1440))),
         )?;
-        state.update_record_source(recording_source(&reader, &m, subtype));
+        let source = recording_source(&reader, &m, subtype);
+        if let Some(rate) = rate
+            && !source.is_some_and(|s| crate::routine::equal_rate((s.fps_num, s.fps_den), rate))
+        {
+            return Err("Camera did not negotiate or maintain the requested exact frame rate".into());
+        }
+        state.update_record_source(source);
         state.stage("Waiting for first sample (MF ReadSample)");
         let mut sequence = 0;
         let mut bad_jpeg = 0;
@@ -692,7 +722,13 @@ fn capture(
                 )?;
             }
             if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
-                state.update_record_source(recording_source(&reader, &m, subtype));
+                let source = recording_source(&reader, &m, subtype);
+                if let Some(rate) = rate
+                    && !source.is_some_and(|s| crate::routine::equal_rate((s.fps_num, s.fps_den), rate))
+                {
+                    return Err("Camera did not negotiate or maintain the requested exact frame rate".into());
+                }
+                state.update_record_source(source);
             }
             let Some(sample) = sample else {
                 stream_tick |= flags & MF_SOURCE_READERF_STREAMTICK.0 as u32 != 0;
@@ -733,7 +769,7 @@ fn capture(
                     }
                 };
                 if let Some(w) = &writer {
-                    state.submit_record(w, ordinal, ts, discontinuity, pixels.clone());
+                    state.submit_record(w, ordinal, ts, discontinuity, pixels.clone(), captured);
                 }
                 pixels
             } else if subtype == MFVideoFormat_MJPG {
@@ -741,7 +777,7 @@ fn capture(
                     let payload = Arc::new(copy_compressed(&buffer)?);
                     let decoded = decode_jpeg(&payload, &m);
                     if decoded.is_ok() {
-                        state.submit_record(w, ordinal, ts, discontinuity, payload);
+                        state.submit_record(w, ordinal, ts, discontinuity, payload, captured);
                     }
                     decoded
                 } else {
@@ -887,6 +923,7 @@ struct NativeType {
     w: usize,
     h: usize,
     fps: f64,
+    rate: (u32, u32),
     ty: IMFMediaType,
 }
 fn native_types(r: &IMFSourceReader, s: &State) -> Vec<NativeType> {
@@ -912,6 +949,7 @@ fn native_types(r: &IMFSourceReader, s: &State) -> Vec<NativeType> {
                 w: (size >> 32) as usize,
                 h: size as u32 as usize,
                 fps,
+                rate: ((rate >> 32) as u32, rate as u32),
                 ty,
             });
         }
@@ -943,10 +981,12 @@ fn select_exact(
     types: &[NativeType],
     sub: GUID,
     (w, h): (usize, usize),
+    rate: Option<(u32, u32)>,
 ) -> Result<()> {
     let mut matches: Vec<_> = types
         .iter()
-        .filter(|m| m.format == sub && (m.w, m.h) == (w, h))
+        .filter(|m| m.format == sub && (m.w, m.h) == (w, h)
+            && rate.is_none_or(|r| crate::routine::equal_rate(m.rate, r)))
         .collect();
     matches.sort_by(|a, b| (a.fps - 30.).abs().total_cmp(&(b.fps - 30.).abs()));
     let fmt = format_name(sub);
@@ -964,7 +1004,8 @@ fn select_exact(
         }
     }
     Err(format!(
-        "Unavailable: native {fmt} {w}�~{h}{}; see camera modes or choose Detail",
+        "Unavailable: native {fmt} {w}x{h}{}{}",
+        rate.map_or(String::new(), |(n, d)| format!(" at {n}/{d} fps")),
         last.map_or(String::new(), |hr| format!(" (HRESULT 0x{hr:08X})"))
     )
     .into())

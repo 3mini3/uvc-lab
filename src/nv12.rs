@@ -88,6 +88,46 @@ pub fn description(m: &Nv12Meta, height: usize) -> String {
         m.transfer
     )
 }
+/// CPU photo encoding for native preview buffers. Match the preview matrix/range
+/// defaults; nearest chroma samples suffice for the PNG, never for native recording.
+pub fn photo_rgb(frame: &Frame) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    let Some(meta) = frame.nv12.as_ref().or(frame.yuy2.as_ref()) else {
+        return Ok(crate::gpu::packed_rgb(frame));
+    };
+    let w = frame.width;
+    let h = frame.height;
+    let n = w.checked_mul(h).ok_or("Frame is too large")?;
+    let is_nv12 = frame.nv12.is_some();
+    if w == 0 || h == 0 || w % 2 != 0 || (is_nv12 && h % 2 != 0) ||
+        frame.rgb.len() != if is_nv12 { n + n / 2 } else { n * 2 }
+    {
+        return Err("Unexpected native frame layout".into());
+    }
+    let c = color(meta, h);
+    let kg = 1.0 - c.kr - c.kb;
+    let encode = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+    let mut out = Vec::with_capacity(n * 3);
+    for y in 0..h {
+        for x in 0..w {
+            let (luma, u, v) = if is_nv12 {
+                let uv = n + (y / 2) * w + (x & !1);
+                (frame.rgb[y * w + x], frame.rgb[uv], frame.rgb[uv + 1])
+            } else {
+                let p = (y * w + (x & !1)) * 2;
+                (frame.rgb[p + (x & 1) * 2], frame.rgb[p + 1], frame.rgb[p + 3])
+            };
+            let y = (f32::from(luma) / 255.0 - c.y0) * c.ys;
+            let cb = (f32::from(u) - 128.0) / 255.0 * c.cs;
+            let cr = (f32::from(v) - 128.0) / 255.0 * c.cs;
+            let r = y + 2.0 * (1.0 - c.kr) * cr;
+            let b = y + 2.0 * (1.0 - c.kb) * cb;
+            let g = (y - c.kr * r - c.kb * b) / kg;
+            out.extend_from_slice(&[encode(r), encode(g), encode(b)]);
+        }
+    }
+    Ok(std::borrow::Cow::Owned(out))
+}
+
 impl Nv12 {
     pub fn error(&self) -> Option<String> {
         self.0.lock().unwrap().error.clone()

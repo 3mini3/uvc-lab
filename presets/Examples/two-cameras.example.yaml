@@ -1,0 +1,15 @@
+version: 1
+steps:
+  - action: repeat
+    count: 3
+    steps:
+      - action: wait
+        seconds: 5
+      - action: photo
+      - action: camera
+        name: B
+      - action: record
+        seconds: 5
+      - action: camera
+        name: A
+      - action: photo
