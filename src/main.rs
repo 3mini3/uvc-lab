@@ -323,7 +323,8 @@ impl Lab {
         v.selection.bg_fill = Color::from_rgb(92, 54, 29);
         v.widgets.active.fg_stroke.color = ORANGE;
         v.widgets.noninteractive.bg_fill = Color::from_rgb(53, 56, 60);
-        ctx.set_visuals(v);
+        ctx.set_theme(egui::Theme::Dark);
+        ctx.set_visuals_of(egui::Theme::Dark, v);
         ctx.style_mut(|s| {
             s.spacing.item_spacing = egui::vec2(6., 4.);
             s.spacing.button_padding = egui::vec2(7., 3.);
