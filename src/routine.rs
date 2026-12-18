@@ -230,7 +230,7 @@ impl Default for Script {
     fn default() -> Self {
         Self {
             version: 1,
-            steps: vec![Step::Wait { seconds: 5.0 }, Step::Photo],
+            steps: vec![Step::Wait { seconds: 5.0 }, Step::Photo {}],
         }
     }
 }
@@ -238,7 +238,7 @@ impl Default for Script {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {
     Wait { seconds: f64 },
-    Photo,
+    Photo {},
     Camera { name: String },
     Record { seconds: f64 },
     Repeat { count: u16, steps: Vec<Step> },
@@ -333,7 +333,7 @@ fn add(
                 }
                 Action::Camera(name.clone())
             }
-            Step::Photo => Action::Photo,
+            Step::Photo {} => Action::Photo,
         };
         plan.push(Operation {
             action,

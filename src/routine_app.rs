@@ -1172,7 +1172,7 @@ fn step_list(ui: &mut Ui, steps: &mut Vec<Step>, depth: usize, salt: (&str, usiz
                             ui.label("Wait");
                             time_editor(ui, seconds, 0.0);
                         }
-                        Step::Photo => {
+                        Step::Photo {} => {
                             ui.label("Take PNG photo");
                         }
                         Step::Camera { name } => {
@@ -1227,7 +1227,7 @@ fn step_list(ui: &mut Ui, steps: &mut Vec<Step>, depth: usize, salt: (&str, usiz
             ui.menu_button("＋ Add step", |ui| {
                 let mut types = vec![
                     ("Wait", Step::Wait { seconds: 5. }),
-                    ("Take photo", Step::Photo),
+                    ("Take photo", Step::Photo {}),
                     ("Switch camera", Step::Camera { name: "A".into() }),
                     ("Record native video", Step::Record { seconds: 5. }),
                 ];
@@ -1236,7 +1236,7 @@ fn step_list(ui: &mut Ui, steps: &mut Vec<Step>, depth: usize, salt: (&str, usiz
                         "Repeat",
                         Step::Repeat {
                             count: 2,
-                            steps: vec![Step::Photo],
+                            steps: vec![Step::Photo {}],
                         },
                     ));
                 }
